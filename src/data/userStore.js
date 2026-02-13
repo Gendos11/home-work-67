@@ -138,6 +138,30 @@ function normalizeUpdatePayload(update) {
 }
 
 async function findUsers({ filter = {}, projection = {}, sort = { createdAt: -1 }, limit = 50, skip = 0 } = {}) {
+  const cursor = getUsersCursor({
+    filter,
+    projection,
+    sort,
+    limit,
+    skip
+  });
+  const users = [];
+
+  for await (const document of cursor) {
+    users.push(normalizeDocument(document));
+  }
+
+  return users;
+}
+
+function getUsersCursor({
+  filter = {},
+  projection = {},
+  sort = { createdAt: -1 },
+  limit = 50,
+  skip = 0,
+  batchSize
+} = {}) {
   const options = {};
 
   if (isPlainObject(projection) && Object.keys(projection).length > 0) {
@@ -158,8 +182,109 @@ async function findUsers({ filter = {}, projection = {}, sort = { createdAt: -1 
     cursor.limit(limit);
   }
 
-  const users = await cursor.toArray();
-  return users.map(normalizeDocument);
+  if (Number.isInteger(batchSize) && batchSize > 0) {
+    cursor.batchSize(batchSize);
+  }
+
+  return cursor;
+}
+
+async function aggregateUsersStatistics({ topDomainsLimit = 5 } = {}) {
+  const safeTopDomainsLimit = Number.isInteger(topDomainsLimit)
+    ? Math.min(Math.max(topDomainsLimit, 1), 20)
+    : 5;
+
+  const pipeline = [
+    {
+      $project: {
+        createdAt: 1,
+        emailDomain: {
+          $toLower: {
+            $ifNull: [
+              {
+                $arrayElemAt: [{ $split: [{ $ifNull: ["$email", ""] }, "@"] }, 1]
+              },
+              ""
+            ]
+          }
+        }
+      }
+    },
+    {
+      $facet: {
+        summary: [
+          {
+            $group: {
+              _id: null,
+              totalUsers: { $sum: 1 },
+              uniqueDomains: { $addToSet: "$emailDomain" },
+              earliestCreatedAt: { $min: "$createdAt" },
+              latestCreatedAt: { $max: "$createdAt" }
+            }
+          },
+          {
+            $project: {
+              _id: 0,
+              totalUsers: 1,
+              earliestCreatedAt: 1,
+              latestCreatedAt: 1,
+              uniqueDomainsCount: {
+                $size: {
+                  $filter: {
+                    input: "$uniqueDomains",
+                    as: "domain",
+                    cond: {
+                      $and: [{ $ne: ["$$domain", ""] }, { $ne: ["$$domain", null] }]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ],
+        topDomains: [
+          {
+            $match: {
+              emailDomain: { $ne: "" }
+            }
+          },
+          {
+            $group: {
+              _id: "$emailDomain",
+              usersCount: { $sum: 1 }
+            }
+          },
+          {
+            $sort: {
+              usersCount: -1,
+              _id: 1
+            }
+          },
+          {
+            $limit: safeTopDomainsLimit
+          }
+        ]
+      }
+    }
+  ];
+
+  const [aggregateResult = { summary: [], topDomains: [] }] =
+    await User.collection.aggregate(pipeline).toArray();
+
+  const summary = aggregateResult.summary[0] || {
+    totalUsers: 0,
+    uniqueDomainsCount: 0,
+    earliestCreatedAt: null,
+    latestCreatedAt: null
+  };
+
+  return {
+    ...summary,
+    topDomains: aggregateResult.topDomains.map((item) => ({
+      domain: item._id,
+      usersCount: item.usersCount
+    }))
+  };
 }
 
 async function insertOneUser(document) {
@@ -213,6 +338,8 @@ module.exports = {
   findByEmail,
   listUsers,
   findUsers,
+  getUsersCursor,
+  aggregateUsersStatistics,
   insertOneUser,
   insertManyUsers,
   updateOneUser,
